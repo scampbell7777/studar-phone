@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.webmanifest">
+<title>studar</title>
+<style>
+ html,body{margin:0;height:100%;overflow:hidden;background:#111;color:#ddd;font-family:-apple-system,Helvetica,sans-serif}
+ #root{position:absolute;left:0;top:0;transform-origin:0 0;overflow:hidden}
+ #top{display:flex;height:52px;gap:6px;padding:4px 6px;box-sizing:border-box}
+ #btn{flex:0 0 140px;font-size:22px;font-weight:700;border:0;border-radius:10px;color:#fff;background:#1a7f37}
+ #btn.stop{background:#b00020}
+ #btn.conn{background:#1f5fbf}
+ #btn:disabled{background:#555}
+ #banner{flex:1;border-radius:10px;font-size:30px;font-weight:700;text-align:center;line-height:44px;color:#fff;white-space:nowrap;overflow:hidden}
+ #banner.stud{background:#d00000}
+ #banner.msg{font-size:16px;font-weight:400;color:#aaa}
+ #flip{flex:0 0 44px;font-size:22px;border:0;border-radius:10px;background:#333;color:#ccc}
+ canvas{display:block;width:100%;background:#000;margin-top:3px}
+</style></head><body>
+<div id="root">
+<div id="top"><button id="btn">CONNECT</button><div id="banner"></div><button id="flip">&#8635;</button></div>
+<canvas id="score"></canvas>
+<canvas id="band"></canvas>
+<canvas id="wf"></canvas>
+</div>
+<script src="studar.js"></script>
+<script>
+// Same layout and plots as ../phone_view.html, but the phone talks to the board itself over Web
+// Bluetooth (Bluefy on iOS) instead of polling collect.py.
+const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-5a7c1e3f6b21',
+      CTRL='8f1e0003-3b6c-4b8e-9d2a-5a7c1e3f6b21', NAME='studarpcb';
+const CMD_PRESS=0x0C, CMD_LIVE=0x0D;
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+
+// Landscape always: in portrait the page is turned 90 degrees so the distance axis runs along the
+// long side of the phone. The rotate button flips it 180 degrees (which way the phone is mounted).
+let flip=localStorage.getItem('flip2')!=='0';   // default: flipped (matches how the phone is mounted)
+function layout(){
+  const W=window.innerWidth,H=window.innerHeight,root=document.getElementById('root');
+  const portrait=H>W, w=portrait?H:W, h=portrait?W:H;
+  root.style.width=w+'px'; root.style.height=h+'px';
+  if(!portrait) root.style.transform=flip?`translate(${W}px,${H}px) rotate(180deg)`:'none';
+  else root.style.transform=flip?`translate(0,${H}px) rotate(-90deg)`:`translate(${W}px,0) rotate(90deg)`;
+  const avail=h-52-12, hs={score:0.42,band:0.26,wf:0.32};
+  for(const id in hs){const c=document.getElementById(id);c.dataset.h=Math.floor(avail*hs[id]);c.width=0}
+  dirty=true;
+}
+let dirty=true;
+window.addEventListener('resize',layout); window.addEventListener('orientationchange',()=>setTimeout(layout,200));
+document.getElementById('flip').onclick=()=>{flip=!flip;localStorage.setItem('flip2',flip?'1':'0');layout()};
+layout();
+function fit(c){const r=window.devicePixelRatio||1;const w=c.clientWidth,hh=parseInt(c.dataset.h);if(c.width!==w*r||c.height!==hh*r){c.width=w*r;c.height=hh*r;c.style.height=hh+'px';}return r}
+function mn(a){let m=Infinity;for(const v of a)if(v<m)m=v;return m}
+function mx(a){let m=-Infinity;for(const v of a)if(v>m)m=v;return m}
+function plot(c,xs,series,ylim,extra){
+  const r=fit(c),W=c.width,H=c.height,g=c.getContext('2d');g.clearRect(0,0,W,H);
+  if(!xs.length)return;
+  let x0=mn(xs),x1=mx(xs);if(x1-x0<200){const m=(x0+x1)/2;x0=m-100;x1=m+100}
+  let y0=ylim?ylim[0]:Infinity,y1=ylim?ylim[1]:-Infinity;
+  if(!ylim){for(const s of series)for(const v of s.y){y0=Math.min(y0,v);y1=Math.max(y1,v)}const p=(y1-y0)*0.1+0.5;y0-=p;y1+=p}
+  const X=x=>(x-x0)/(x1-x0)*(W-40*r)+30*r, Y=y=>H-(y-y0)/(y1-y0)*(H-16*r)-8*r;
+  if(extra)extra(g,X,Y,W,H,r);
+  g.fillStyle='#888';g.font=(11*r)+'px sans-serif';g.fillText(Math.round(x0)+' mm',30*r,H-2*r);g.fillText(Math.round(x1)+' mm',W-70*r,H-2*r);
+  g.fillText(y1.toFixed(0),2*r,12*r);g.fillText(y0.toFixed(0),2*r,H-10*r);
+  // series with s.dir: forward points in s.c, backward points in s.cb, each pass its own line
+  for(const s of series){g.lineWidth=2*r;g.setLineDash(s.d?[6*r,4*r]:[]);
+    if(!s.dir){g.strokeStyle=s.c;g.beginPath();
+      for(let i=0;i<xs.length;i++){const px=X(xs[i]),py=Y(s.y[i]);i?g.lineTo(px,py):g.moveTo(px,py)}g.stroke();continue}
+    for(const want of [1,-1]){g.strokeStyle=want>0?s.c:s.cb;g.beginPath();let pen=false;
+      for(let i=0;i<xs.length;i++){if(s.dir[i]!==want){pen=false;continue}
+        const px=X(xs[i]),py=Y(s.y[i]);pen?g.lineTo(px,py):g.moveTo(px,py);pen=true}g.stroke()}}
+  g.setLineDash([]);
+}
+const wfTmp=document.createElement('canvas');
+function wf(c,d){
+  const r=fit(c),W=c.width,H=c.height,g=c.getContext('2d');if(!d)return;
+  const n=d.n,p=d.p,raw=d.q,img=g.createImageData(n,p);
+  for(let i=0;i<n;i++)for(let j=0;j<p;j++){const v=raw[i*p+j],k=((p-1-j)*n+i)*4;
+    img.data[k]=v<128?0:(v-128)*2;img.data[k+1]=v;img.data[k+2]=v<128?128+v:255-(v-128)*2;img.data[k+3]=255}
+  wfTmp.width=n;wfTmp.height=p;wfTmp.getContext('2d').putImageData(img,0,0);
+  g.imageSmoothingEnabled=false;g.clearRect(0,0,W,H);g.drawImage(wfTmp,0,0,W,H);
+  for(const [y,col] of [[5,'#0ff'],[20,'#0ff'],[60,'#f0f']]){g.strokeStyle=col;g.setLineDash([6*r,4*r]);g.beginPath();const py=H-y/p*H;g.moveTo(0,py);g.lineTo(W,py);g.stroke()}
+  g.setLineDash([]);
+}
+
+// ---- Bluetooth ----
+const live=new STUDAR.Live();
+let dev=null,ctrl=null,connected=false,connecting=false,busy=false,active=false,msg='',retry=0;
+function onData(e){const v=e.target.value;live.handle(new Uint8Array(v.buffer,v.byteOffset,v.byteLength));dirty=true}
+async function write(b){const a=new Uint8Array([b]);
+  if(ctrl.writeValueWithResponse)await ctrl.writeValueWithResponse(a);else await ctrl.writeValue(a)}
+async function connect(){
+  if(connecting)return;
+  if(!navigator.bluetooth){msg='no Web Bluetooth: open in Bluefy';show();return}
+  connecting=true;msg='';show();
+  try{
+    if(!dev){
+      dev=await navigator.bluetooth.requestDevice({filters:[{name:NAME}],optionalServices:[SVC]});
+      dev.addEventListener('gattserverdisconnected',onGone);
+    }
+    const srv=await dev.gatt.connect();
+    const svc=await srv.getPrimaryService(SVC);
+    const data=await svc.getCharacteristic(DATA);
+    ctrl=await svc.getCharacteristic(CTRL);
+    data.removeEventListener('characteristicvaluechanged',onData);
+    data.addEventListener('characteristicvaluechanged',onData);
+    await data.startNotifications();
+    await write(CMD_LIVE);
+    connected=true;retry=0;
+  }catch(e){
+    msg=(e&&e.name==='NotFoundError')?'':String((e&&e.message)||e).slice(0,60);
+    if(dev&&dev.gatt.connected)try{dev.gatt.disconnect()}catch(_){}
+  }
+  connecting=false;show();
+}
+function onGone(){
+  connected=false;ctrl=null;show();
+  // try to get the link back by itself a few times; after that the button reconnects
+  if(retry<3){retry++;setTimeout(()=>{if(!connected)connect()},1000*retry)}
+}
+document.getElementById('btn').onclick=async()=>{
+  if(!connected){retry=0;connect();return}
+  const btn=document.getElementById('btn');busy=true;btn.disabled=true;
+  // START only when no session runs, STOP only when one does: one press each (live mode)
+  try{const s=live.snapshot();if(s.active===active)await write(CMD_PRESS)}catch(e){}
+  setTimeout(()=>{busy=false;show()},800);
+};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dev&&!connected&&!connecting){retry=0;connect()}});
+
+// ---- drawing (state from studar.js, same content as collect.py's /state) ----
+function show(){
+  const btn=document.getElementById('btn'),b=document.getElementById('banner'),s=live.snapshot();
+  active=connected&&s.active;
+  if(!connected){b.textContent=msg;b.className=msg?'msg':''}
+  else{b.textContent=s.stud?'STUD':'';b.className=s.stud?'stud':''}
+  btn.textContent=connected?(active?'STOP':'START'):(connecting?'...':(dev?'RECONNECT':'CONNECT'));
+  btn.className=connected?(active?'stop':''):'conn';btn.disabled=connecting||(connected&&busy);
+  return s;
+}
+function draw(){
+  const s=show(),xs=s.trace.x;
+  plot(document.getElementById('score'),xs,[{y:s.trace.score,c:'#ff0',cb:'#5ac8ff',dir:s.trace.dir}],[Math.min(-5,mn(s.trace.score)),Math.max(25,mx(s.trace.score))],
+    (g,X,Y,W,H,r)=>{g.fillStyle='rgba(255,0,0,0.3)';for(const [a,bb] of s.studs){const p=X(Math.min(a,bb)),q=X(Math.max(a,bb));g.fillRect(p,0,Math.max(q-p,2),H)}
+      for(const [v,col] of [[11,'#f44'],[6,'#f99']]){g.strokeStyle=col;g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(v));g.lineTo(W,Y(v));g.stroke()}
+      if(xs.length){g.strokeStyle='#0f0';g.setLineDash([]);g.lineWidth=2*r;const px=X(xs[xs.length-1]);g.beginPath();g.moveTo(px,0);g.lineTo(px,H);g.stroke()}});
+  plot(document.getElementById('band'),xs,[{y:s.trace.v,c:'#fff',cb:'#5ac8ff',dir:s.trace.dir},{y:s.trace.base,c:'#fa0',d:1}]);
+  wf(document.getElementById('wf'),s.wf);
+}
+function tick(){if(dirty){dirty=false;try{draw()}catch(e){}}setTimeout(tick,150)}
+show();tick();
+</script></body></html>
