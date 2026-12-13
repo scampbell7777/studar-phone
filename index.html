@@ -18,16 +18,21 @@
  #banner.cu{background:#c06000}
  #banner.pipe2{background:#14305f}
  #banner.msg{font-size:16px;font-weight:400;color:#aaa}
- #rec,#save{flex:0 0 70px;font-size:18px;font-weight:700;border:0;border-radius:10px;background:#333;color:#ccc}
- #rec.on{background:#b00020;color:#fff}
- #save{background:#1f5fbf;color:#fff}
+ #recl{flex:0 0 74px;display:flex;align-items:center;justify-content:center;gap:4px;font-size:18px;font-weight:700;border-radius:10px;background:#333;color:#ccc}
+ #recl.on{background:#b00020;color:#fff}
+ #recl.dis{opacity:0.5}
+ #rec{width:22px;height:22px;margin:0}
+ #save,#clr{flex:0 0 64px;font-size:18px;font-weight:700;border:0;border-radius:10px;color:#fff}
+ #save{background:#1f5fbf}
+ #clr{background:#555}
+ #clr.sure{background:#b00020}
  #flip{flex:0 0 44px;font-size:22px;border:0;border-radius:10px;background:#333;color:#ccc}
  canvas{display:block;width:100%;background:#000;margin-top:3px}
  #ver{position:fixed;right:4px;bottom:2px;font-size:11px;color:#777;pointer-events:none;z-index:9}
 </style></head><body>
-<div id="ver">page v7 (REC = fast detector)</div>
+<div id="ver">page v8 (rec = fast detector)</div>
 <div id="root">
-<div id="top"><button id="btn">CONNECT</button><button id="rec">REC</button><button id="save" style="display:none">SAVE</button><div id="banner"></div><button id="flip">&#8635;</button></div>
+<div id="top"><button id="btn">CONNECT</button><label id="recl"><input type="checkbox" id="rec">rec</label><button id="save" style="display:none">SAVE</button><button id="clr" style="display:none">CLR</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
 <canvas id="band"></canvas>
 <canvas id="wf"></canvas>
@@ -39,7 +44,7 @@
 // Bluetooth (Bluefy on iOS) instead of polling collect.py.
 const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-5a7c1e3f6b21',
       CTRL='8f1e0003-3b6c-4b8e-9d2a-5a7c1e3f6b21', NAME='studarpcb';
-const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A;
+const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A, CMD_END=0x0B;
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{});
 
 // Landscape always: in portrait the page is turned 90 degrees so the distance axis runs along the
@@ -122,8 +127,13 @@ function evOut(e){const key=(e.session===undefined?0:e.session)+':'+e.id;const i
   evs.push(o);if(evs.length>300)evs.shift()}
 function algoReset(){algo.reset();evs=[];atr=[];finished=true}
 async function setMode(){if(connected||ctrl)await write(rec?CMD_COLLECT:CMD_LIVE)}
-document.getElementById('rec').onclick=async()=>{if(active)return;rec=!rec;localStorage.setItem('rec',rec?'1':'0');
+document.getElementById('rec').onchange=async(ev)=>{if(active){ev.target.checked=rec;return}rec=ev.target.checked;localStorage.setItem('rec',rec?'1':'0');
   try{await setMode()}catch(e){}live.reset();algoReset();show();dirty=true};
+// CLR: drop the recording kept on the phone (unsaved data and the last file). Two taps: the first arms it for 3 s.
+let clrArm=0;
+document.getElementById('clr').onclick=()=>{const now=Date.now();
+  if(now-clrArm>3000){clrArm=now;show();setTimeout(show,3100);return}
+  clrArm=0;chunks=[];nbytes=0;lastFile=null;show()};
 document.getElementById('save').onclick=async()=>{
   if(nbytes){const d=new Date(),z=n=>String(n).padStart(2,'0');
     lastFile=new File(chunks,`studar_${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.bin`,{type:'application/octet-stream'});
@@ -168,16 +178,25 @@ document.getElementById('btn').onclick=async()=>{
   const btn=document.getElementById('btn');busy=true;btn.disabled=true;
   // START only when no session runs, STOP only when one does. Live: one press each. REC (collection
   // mode): a session ends on a double tap.
-  try{const s=live.snapshot();if(s.active===active){if(!active&&rec){evs=[];atr=[]}await write(CMD_PRESS);
-    if(active&&rec){await new Promise(r=>setTimeout(r,120));await write(CMD_PRESS)}}}catch(e){}
-  setTimeout(()=>{busy=false;show()},800);
+  // The board's 1 Hz status ('K') says whether a session runs; START = one press, STOP = end the
+  // session outright (0x0B ends it, then 0x0A / 0x0D puts the mode back), so no double-tap timing and
+  // no reliance on start / end events that can arrive late behind the frame backlog.
+  try{const want=!boardActive();
+    if(want){if(rec){evs=[];atr=[]}await write(CMD_PRESS)}
+    else{await write(CMD_END);await write(rec?CMD_COLLECT:CMD_LIVE)}
+    pending={want:want,until:Date.now()+3500}}catch(e){}
+  setTimeout(()=>{busy=false;show()},400);
 };
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dev&&!connected&&!connecting){retry=0;connect()}});
 
 // ---- drawing (state from studar.js, same content as collect.py's /state) ----
+let pending=null;   // {want, until}: a START / STOP sent, waiting for the board's status to agree
+function boardActive(){const k=live.k;return k?k.active:live.snapshot().active}
 function show(){
   const btn=document.getElementById('btn'),b=document.getElementById('banner'),s=live.snapshot();
-  active=connected&&s.active;
+  const ba=boardActive();
+  if(pending&&(ba===pending.want||Date.now()>pending.until))pending=null;
+  active=connected&&(pending?pending.want:ba);
   if(!connected){b.textContent=msg;b.className=msg?'msg':''}
   else if(rec){const k=live.k,fill=k?k.fill:0,L=algo.live,last=evs.length?evs[evs.length-1]:null;
     if(active&&L&&L.stud_now){b.textContent='STUD';b.className='stud'}
@@ -187,9 +206,13 @@ function show(){
   else if(s.pipeRecent){b.textContent='PIPE';b.className='pipe'}
   else if(s.pipeOpen){b.textContent='pipe?';b.className='pipe2'}
   else{b.textContent='';b.className=''}
-  const rb=document.getElementById('rec');rb.className=rec?'on':'';rb.disabled=active;
-  const k=live.k;document.getElementById('save').style.display=(!active&&(nbytes||lastFile)&&!(k&&k.fill>0))?'':'none';
-  btn.textContent=connected?(active?'STOP':'START'):(connecting?'...':(dev?'RECONNECT':'CONNECT'));
+  const rb=document.getElementById('rec');rb.checked=rec;rb.disabled=active;
+  document.getElementById('recl').className=(rec?'on':'')+(active?' dis':'');
+  const k=live.k,have=!!(nbytes||lastFile);
+  document.getElementById('save').style.display=(!active&&have&&!(k&&k.fill>0))?'':'none';
+  const cb=document.getElementById('clr');cb.style.display=(!active&&have)?'':'none';
+  const armed=Date.now()-clrArm<3000;cb.textContent=armed?'SURE?':'CLR';cb.className=armed?'sure':'';
+  btn.textContent=connected?(pending?'...':(active?'STOP':'START')):(connecting?'...':(dev?'RECONNECT':'CONNECT'));
   btn.className=connected?(active?'stop':''):'conn';btn.disabled=connecting||(connected&&busy);
   return s;
 }
