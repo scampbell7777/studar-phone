@@ -34,7 +34,7 @@
 const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-5a7c1e3f6b21',
       CTRL='8f1e0003-3b6c-4b8e-9d2a-5a7c1e3f6b21', NAME='studarpcb';
 const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A;
-if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{});
 
 // Landscape always: in portrait the page is turned 90 degrees so the distance axis runs along the
 // long side of the phone. The rotate button flips it 180 degrees (which way the phone is mounted).
