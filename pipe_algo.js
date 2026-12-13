@@ -35,12 +35,14 @@ var PIPEALGO = (function () {
   const NJ = R0_IDX.length;
   const HYST = 25.0, PEND_MAX = 600, RING = 256;
   const MAP_CELL = 4.0, MAP_MAX = 500, MAP_ALPHA_N = 8, BG_EVERY = 16, PT_HIST = 301;
-  const RULES = { t_shadow: -5.0, t_coh: 0.5, t_pt: 5.0, t_shallow: 5.0, t_stud_shadow: -10.5, t_stud_coh: 0.6,
+  // v12 (2026-12-13): STUD = wide deep shadow (w6 = cells below -6 dB), not the near-range rise: that rise was the
+  // test rigs' drywall lip; real studs (house wall 1) show none. t_shallow -1e9 = off.
+  const RULES = { t_shadow: -5.0, t_coh: 0.5, t_pt: 5.0, t_shallow: -1e9, t_stud_shadow: -9.0, t_stud_coh: 0.6, t_stud_w6: 32,
                   t_cu_pt: 8.5, t_cu_recov: 0.8 };
   const EDGE_MM = 25.0, SMOOTH_H = 4, PROV_LINK = 30.0;
   // latency / timing settings (stream_detector.CONFIG; CONFIG_OLD = the first version)
   const CONFIG = { hw_cap: 40, merge: 25, win: 20, peak_w: 10, stud_hold: false, pipe_look: 90, provisional: true,
-                   prov_stud_w6: 0, stud_nms: 90.0, prov_shallow: 6.5 };
+                   prov_stud_w6: 32, stud_nms: 90.0, prov_shallow: -1e9 };
   const CONFIG_OLD = { hw_cap: 110, merge: 45, win: 30, peak_w: 15, stud_hold: true, pipe_look: 146, provisional: false,
                        prov_stud_w6: 0, stud_nms: 70.0, prov_shallow: 5.0 };
 
@@ -208,6 +210,7 @@ var PIPEALGO = (function () {
       this.sh.push(this._smooth_at(this.shr, k, n));
       this.sl.push(this._smooth_at(this.slr, k, n));
       const v = this.sh[k];
+      det.vsh.push([this.xs[k], v, this.idx]); if (det.vsh.length > 6000) det.vsh.splice(0, 1000);
       if (v < -4.0) {
         if (this.run_start === null) { this.run_start = k; this.run_min = k; }
         else if (v < this.sh[this.run_min]) this.run_min = k;
@@ -234,6 +237,7 @@ var PIPEALGO = (function () {
       this.pt.push(pr - median(det.pt_hist));
       this.coh.push(f[1]);
       this.rpk.push(f[2]);
+      det.vpt.push([this.xs[k], this.pt[k], f[1], this.idx]); if (det.vpt.length > 6000) det.vpt.splice(0, 1000);
     }
     const ns = this.pt_raw.length;
     const PW = C.peak_w;
@@ -385,7 +389,7 @@ var PIPEALGO = (function () {
 
   function classify(f, R) {
     if (!(f.smin < R.t_shadow || (f.coh > R.t_coh && f.pt > R.t_pt))) return 'NONE';
-    if (f.shallow > R.t_shallow && f.smin < R.t_stud_shadow && f.coh < R.t_stud_coh) return 'STUD';
+    if (f.shallow > R.t_shallow && f.smin < R.t_stud_shadow && f.coh < R.t_stud_coh && f.w6 >= R.t_stud_w6) return 'STUD';
     if (f.pt > R.t_cu_pt && f.recov < R.t_cu_recov) return 'COPPER';
     return 'PLASTIC';
   }
@@ -406,6 +410,8 @@ var PIPEALGO = (function () {
     this.cur = null; this.npass = 0; this.dir = 0;
     this.held0 = []; this.x0 = null; this.ext = null; this.pending = [];
     this.out = []; this.nid = 0; this.x_now = 0.0;
+    // display traces (v12): vsh [x, shadow dB, pass], vpt [x, focused echo dB over its running median, coh, pass]
+    this.vsh = []; this.vpt = [];
     // live: x mm now, dir, shadow / shallow dB at the device (~5 mm behind), stud_now (stud shadow under the
     // device now), target_now (something blocking the beam), bg_cells (4 mm wall cells seen; < ~40 = still learning)
     this.live = { x: 0.0, dir: 0, shadow: 0.0, shallow: 0.0, stud_now: false, target_now: false, bg_cells: 0 };
@@ -478,7 +484,8 @@ var PIPEALGO = (function () {
     if (p !== null && p.sh.length) {
       const s = p.sh[p.sh.length - 1], l = p.sl[p.sl.length - 1];
       L.shadow = s; L.shallow = l;
-      L.stud_now = s < this.rules.t_stud_shadow && l > this.rules.t_shallow;
+      let w = 0; for (let i = p.sh.length - 1; i >= 0 && p.sh[i] < -6.0; i--) w++;   // v12: width of the shadow so far
+      L.stud_now = s < this.rules.t_stud_shadow && l > this.rules.t_shallow && w >= (this.rules.t_stud_w6 || 0);
       L.target_now = s < this.rules.t_shadow;
     }
   };
