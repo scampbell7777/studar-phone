@@ -15,6 +15,7 @@
  #banner{flex:1;border-radius:10px;font-size:30px;font-weight:700;text-align:center;line-height:44px;color:#fff;white-space:nowrap;overflow:hidden}
  #banner.stud{background:#d00000}
  #banner.pipe{background:#1f5fbf}
+ #banner.cu{background:#c06000}
  #banner.pipe2{background:#14305f}
  #banner.msg{font-size:16px;font-weight:400;color:#aaa}
  #rec,#save{flex:0 0 70px;font-size:18px;font-weight:700;border:0;border-radius:10px;background:#333;color:#ccc}
@@ -24,7 +25,7 @@
  canvas{display:block;width:100%;background:#000;margin-top:3px}
  #ver{position:fixed;right:4px;bottom:2px;font-size:11px;color:#777;pointer-events:none;z-index:9}
 </style></head><body>
-<div id="ver">page v5 (pipe)</div>
+<div id="ver">page v6 (REC = new detector)</div>
 <div id="root">
 <div id="top"><button id="btn">CONNECT</button><button id="rec">REC</button><button id="save" style="display:none">SAVE</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
@@ -32,6 +33,7 @@
 <canvas id="wf"></canvas>
 </div>
 <script src="studar.js"></script>
+<script src="pipe_algo.js"></script>
 <script>
 // Same layout and plots as ../phone_view.html, but the phone talks to the board itself over Web
 // Bluetooth (Bluefy on iOS) instead of polling collect.py.
@@ -100,11 +102,22 @@ let dev=null,ctrl=null,connected=false,connecting=false,busy=false,active=false,
 let rec=localStorage.getItem('rec')==='1',chunks=[],nbytes=0,lastFile=null;
 function onData(e){const v=e.target.value,u=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
   if(rec){const h=new DataView(new ArrayBuffer(10));h.setFloat64(0,Date.now()/1000,true);h.setUint16(8,u.length,true);
-    chunks.push(h.buffer,u.slice());nbytes+=10+u.length}
-  live.handle(u);dirty=true}
+    chunks.push(h.buffer,u.slice());nbytes+=10+u.length;
+    try{const ev=algo.handle(u);for(const e of ev)evOut(e);
+      const L=algo.live;if(L&&L.x!==undefined&&(!atr.length||atr[atr.length-1][0]!==L.x)){atr.push([L.x,L.shadow,L.shallow]);if(atr.length>4500)atr.splice(0,500)}
+    }catch(err){algoErr=String(err).slice(0,40)}}
+  live.handle(u);
+  if(rec){const k=live.k;if(k&&k.active)finished=false;
+    else if(k&&!k.active&&k.fill===0&&!finished&&atr.length){finished=true;try{for(const e of algo.finish())evOut(e)}catch(err){}}}
+  dirty=true}
+// new detector (pipe_algo.js, analysis_free): runs on the full frames of REC mode
+const algo=new PIPEALGO.Runner();
+let evs=[],atr=[],finished=true,algoErr='',lastSess=-1;
+function evOut(e){if(e.session!==undefined&&e.session!==lastSess){lastSess=e.session}evs.push({cls:e.cls,x:e.x,t:Date.now()});if(evs.length>300)evs.shift()}
+function algoReset(){algo.reset();evs=[];atr=[];finished=true}
 async function setMode(){if(connected||ctrl)await write(rec?CMD_COLLECT:CMD_LIVE)}
 document.getElementById('rec').onclick=async()=>{if(active)return;rec=!rec;localStorage.setItem('rec',rec?'1':'0');
-  try{await setMode()}catch(e){}live.reset();show();dirty=true};
+  try{await setMode()}catch(e){}live.reset();algoReset();show();dirty=true};
 document.getElementById('save').onclick=async()=>{
   if(nbytes){const d=new Date(),z=n=>String(n).padStart(2,'0');
     lastFile=new File(chunks,`studar_${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.bin`,{type:'application/octet-stream'});
@@ -149,7 +162,7 @@ document.getElementById('btn').onclick=async()=>{
   const btn=document.getElementById('btn');busy=true;btn.disabled=true;
   // START only when no session runs, STOP only when one does. Live: one press each. REC (collection
   // mode): a session ends on a double tap.
-  try{const s=live.snapshot();if(s.active===active){await write(CMD_PRESS);
+  try{const s=live.snapshot();if(s.active===active){if(!active&&rec){evs=[];atr=[]}await write(CMD_PRESS);
     if(active&&rec){await new Promise(r=>setTimeout(r,120));await write(CMD_PRESS)}}}catch(e){}
   setTimeout(()=>{busy=false;show()},800);
 };
@@ -160,8 +173,10 @@ function show(){
   const btn=document.getElementById('btn'),b=document.getElementById('banner'),s=live.snapshot();
   active=connected&&s.active;
   if(!connected){b.textContent=msg;b.className=msg?'msg':''}
-  else if(rec){const k=live.k,fill=k?k.fill:0;b.className='msg';
-    b.textContent=`REC ${(nbytes/1e6).toFixed(1)} MB`+(k?`  ring ${fill}%`:'')+(!active&&fill>0?'  receiving...':'')}
+  else if(rec){const k=live.k,fill=k?k.fill:0,L=algo.live,last=evs.length?evs[evs.length-1]:null;
+    if(active&&L&&L.stud_now){b.textContent='STUD';b.className='stud'}
+    else if(last&&Date.now()-last.t<2500){b.textContent=last.cls==='STUD'?'STUD':last.cls==='COPPER'?'PIPE (copper?)':'PIPE';b.className=last.cls==='STUD'?'stud':last.cls==='COPPER'?'cu':'pipe'}
+    else{b.className='msg';b.textContent=(algoErr?'ERR '+algoErr+' ':'')+(active&&L&&L.bg_cells<40?'learning wall... ':'')+`REC ${(nbytes/1e6).toFixed(1)} MB`+(k?`  ring ${fill}%`:'')+(!active&&fill>0?'  receiving...':'')}}
   else if(s.stud){b.textContent='STUD';b.className='stud'}
   else if(s.pipeRecent){b.textContent='PIPE';b.className='pipe'}
   else if(s.pipeOpen){b.textContent='pipe?';b.className='pipe2'}
@@ -172,7 +187,21 @@ function show(){
   btn.className=connected?(active?'stop':''):'conn';btn.disabled=connecting||(connected&&busy);
   return s;
 }
+const EVC={STUD:'rgba(255,40,40,0.85)',PLASTIC:'rgba(40,120,255,0.9)',COPPER:'rgba(255,140,0,0.95)'};
+function drawRec(){
+  const xs=atr.map(t=>t[0]),dir=xs.length?STUDAR.passDirs(xs):[];
+  const marks=(g,X,Y,W,H,r)=>{for(const e of evs){g.fillStyle=EVC[e.cls]||'#fff';g.fillRect(X(e.x)-2*r,0,4*r,H)}
+      if(xs.length){g.strokeStyle='#0f0';g.setLineDash([]);g.lineWidth=2*r;const px=X(xs[xs.length-1]);g.beginPath();g.moveTo(px,0);g.lineTo(px,H);g.stroke()}};
+  plot(document.getElementById('score'),xs,[{y:atr.map(t=>-t[1]),c:'#ff0',cb:'#5ac8ff',dir:dir}],[-3,25],
+    (g,X,Y,W,H,r)=>{marks(g,X,Y,W,H,r);for(const [v,col] of [[10.5,'#f44'],[5,'#0cf']]){g.strokeStyle=col;g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(v));g.lineTo(W,Y(v));g.stroke()}});
+  plot(document.getElementById('band'),xs,[{y:atr.map(t=>t[2]),c:'#fff',cb:'#5ac8ff',dir:dir}],[-5,22],
+    (g,X,Y,W,H,r)=>{marks(g,X,Y,W,H,r);g.strokeStyle='#f44';g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(5));g.lineTo(W,Y(5));g.stroke()});
+  const c=document.getElementById('wf');fit(c);const g=c.getContext('2d'),r=window.devicePixelRatio||1;g.clearRect(0,0,c.width,c.height);
+  g.font=(14*r)+'px sans-serif';let y=18*r;g.fillStyle='#aaa';g.fillText('top: shadow depth (dB, up = deeper)   middle: wood echo   bars: red STUD, blue PIPE, orange copper?',6*r,y);
+  for(const e of evs.slice(-6).reverse()){y+=18*r;g.fillStyle=EVC[e.cls];g.fillText(`${e.cls==='PLASTIC'?'PIPE':e.cls==='COPPER'?'PIPE (copper?)':'STUD'} at ${Math.round(e.x)} mm`,6*r,y)}
+}
 function draw(){
+  if(rec){show();drawRec();return}
   const s=show(),xs=s.trace.x;
   plot(document.getElementById('score'),xs,[{y:s.trace.score,c:'#ff0',cb:'#5ac8ff',dir:s.trace.dir},{y:s.trace.pscore.map(v=>v*3),c:'#0cf',cb:'#0cf',dir:s.trace.dir,d:1}],[Math.min(-5,mn(s.trace.score)),Math.max(25,mx(s.trace.score))],
     (g,X,Y,W,H,r)=>{g.fillStyle='rgba(255,0,0,0.3)';for(const [a,bb] of s.studs){const p=X(Math.min(a,bb)),q=X(Math.max(a,bb));g.fillRect(p,0,Math.max(q-p,2),H)}

@@ -1,8 +1,8 @@
 // Offline cache for the studar phone page. Network first (always the latest version when online,
 // bypassing the browser's HTTP cache); the cached copy is used only when the network fails.
 // Bump VERSION when the file list changes.
-const VERSION = 'studar-ble-5';
-const FILES = ['./', 'index.html', 'studar.js', 'manifest.webmanifest', 'icon.svg'];
+const VERSION = 'studar-ble-6';
+const FILES = ['./', 'index.html', 'studar.js', 'pipe_algo.js', 'manifest.webmanifest', 'icon.svg'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'no-store' }))))
