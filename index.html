@@ -30,7 +30,7 @@
  canvas{display:block;width:100%;background:#000;margin-top:3px}
  #ver{position:fixed;right:4px;bottom:2px;font-size:11px;color:#777;pointer-events:none;z-index:9}
 </style></head><body>
-<div id="ver">page v8 (rec = fast detector)</div>
+<div id="ver">page v9 (rec = fast detector)</div>
 <div id="root">
 <div id="top"><button id="btn">CONNECT</button><label id="recl"><input type="checkbox" id="rec">rec</label><button id="save" style="display:none">SAVE</button><button id="clr" style="display:none">CLR</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
@@ -45,6 +45,12 @@
 const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-5a7c1e3f6b21',
       CTRL='8f1e0003-3b6c-4b8e-9d2a-5a7c1e3f6b21', NAME='studarpcb';
 const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A, CMD_END=0x0B;
+// Self-update: version.txt holds the newest page version; if it is newer than this page, reload with
+// ?v=N (a new URL, so neither the browser cache nor the service worker can serve the old page).
+const PAGE_V=9;
+function checkUpdate(){if(active)return;fetch('version.txt?t='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{const v=parseInt(t);
+  if(v>PAGE_V){const u=new URL(location.href);u.searchParams.set('v',v);location.replace(u.toString())}}).catch(()=>{})}
+setTimeout(checkUpdate,500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkUpdate()});
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{});
 
 // Landscape always: in portrait the page is turned 90 degrees so the distance axis runs along the
