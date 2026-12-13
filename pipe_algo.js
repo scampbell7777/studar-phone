@@ -497,6 +497,10 @@ var PIPEALGO = (function () {
       this.pending = [];
       this._finish_pass();
       this.cur = null;
+      // frames can still come after end() (the phone calls it when the board's ring reads 0 %, i.e. < 1 % left):
+      // track them from scratch as a new pass instead of feeding the closed one (cur === null threw a TypeError
+      // on every later frame of the session)
+      this.dir = 0; this.x0 = null; this.ext = null; this.held0 = [];
     }
     const out = this.out; this.out = [];
     return out;
@@ -616,7 +620,7 @@ var PIPEALGO = (function () {
 
   function Runner(opts) { this.opts = opts || {}; this.reset(); }
   Runner.prototype.reset = function () {
-    this.dec = new Decoder(); this.det = new Detector(this.opts); this.session = null; this.frames = 0;
+    this.dec = new Decoder(); this.det = new Detector(this.opts); this.session = null; this.frames = 0; this.skipped = 0;
     this.simple = new Simple((this.opts && this.opts.mmPerCount) || 0.9817477042468102);
     this.live = this.det.live;
   };
@@ -628,6 +632,12 @@ var PIPEALGO = (function () {
         if (this.session !== null) evs = evs.concat(this._tag(this.det.end()));
         this.det.reset(); this.simple.reset();
         this.session = it.session;
+      }
+      // guard: a frame more than 20 m from the previous one cannot be real (a garbled encoder count); the pass
+      // would interpolate one cell per mm up to it and freeze the page for minutes. Real gaps (frames lost while
+      // the ring was full) are far shorter and still go through.
+      if (this.det.e0 !== null && Math.abs((it.enc2 - this.det.e0) * this.det.scale - this.det.x_now) > 20000) {
+        this.skipped++; continue;
       }
       this.frames++;
       evs = evs.concat(this._tag(this.det.frame(it.iq, it.enc2)));

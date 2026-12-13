@@ -31,7 +31,7 @@
  canvas{display:block;width:100%;background:#000;margin-top:3px}
  #ver{position:fixed;right:4px;bottom:2px;font-size:11px;color:#777;pointer-events:none;z-index:9}
 </style></head><body>
-<div id="ver">page v13 (3 views: VIEW button)</div>
+<div id="ver">page v14 (3 views, fixes)</div>
 <div id="root">
 <div id="top"><button id="btn">CONNECT</button><label id="recl"><input type="checkbox" id="rec">rec</label><button id="save" style="display:none">SAVE</button><button id="clr" style="display:none">CLR</button><button id="view">VIEW</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
@@ -48,9 +48,13 @@ const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-
 const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A, CMD_END=0x0B;
 // Self-update: version.txt holds the newest page version; if it is newer than this page, reload with
 // ?v=N (a new URL, so neither the browser cache nor the service worker can serve the old page).
-const PAGE_V=11;
-function checkUpdate(){if(active)return;fetch('version.txt?t='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{const v=parseInt(t);
-  if(v>PAGE_V){const u=new URL(location.href);u.searchParams.set('v',v);location.replace(u.toString())}}).catch(()=>{})}
+// PAGE_V must equal version.txt of the same release (bump both together). A reload is tried once per
+// version: if the URL already asks for v and this page is still older (stale server / CDN, or PAGE_V not
+// bumped), it stays put instead of reloading in a loop. No reload while connected or with an unsaved recording
+// (a reload drops the link and the recording held in memory).
+const PAGE_V=14;
+function checkUpdate(){if(active||connected||connecting||nbytes)return;fetch('version.txt?t='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{const v=parseInt(t);
+  if(v>PAGE_V&&!connected&&!nbytes){const u=new URL(location.href);if(u.searchParams.get('v')===String(v))return;u.searchParams.set('v',v);location.replace(u.toString())}}).catch(()=>{})}
 setTimeout(checkUpdate,500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkUpdate()});
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{});
 
@@ -108,7 +112,7 @@ function wf(c,d){
 
 // ---- Bluetooth ----
 const live=new STUDAR.Live();
-let dev=null,ctrl=null,connected=false,connecting=false,busy=false,active=false,msg='',retry=0;
+let dev=null,ctrl=null,dataChr=null,connected=false,connecting=false,busy=false,active=false,msg='',retry=0;
 // REC mode: the board runs in collection mode (raw frames, nothing lost) and every notification is
 // kept in the same layout as collect.py's raw log (f64 time s, u16 length, bytes); SAVE hands the file
 // to the phone (share sheet / download). Convert on the PC: python bin2npz.py <file> --label <name>.
@@ -116,7 +120,13 @@ let rec=localStorage.getItem('rec')==='1',chunks=[],nbytes=0,lastFile=null;
 function onData(e){const v=e.target.value,u=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
   if(rec){const h=new DataView(new ArrayBuffer(10));h.setFloat64(0,Date.now()/1000,true);h.setUint16(8,u.length,true);
     chunks.push(h.buffer,u.slice());nbytes+=10+u.length;
+    // ~200 tiny ArrayBuffers a second: fold them into one Blob now and then (WebKit keeps Blob data out of
+    // the page's JS heap), so a long REC run does not grow the tab until iOS kills it
+    if(chunks.length>=4000)chunks=[new Blob(chunks)];
     try{const ev=algo.handle(u);for(const e of ev)evOut(e);
+      // a new session (also one started with the board's button): drop the old session's trace and markers,
+      // its x axis restarts at 0
+      if(algo.session!==null&&algo.session!==lastSess){lastSess=algo.session;atr=[];const p=lastSess+':';evs=evs.filter(e=>e.key.startsWith(p))}
       const L=algo.live;if(L&&L.x!==undefined&&(!atr.length||atr[atr.length-1][0]!==L.x)){atr.push([L.x,L.shadow,L.shallow]);if(atr.length>4500)atr.splice(0,500)}
     }catch(err){algoErr=String(err).slice(0,40)}}
   live.handle(u);
@@ -133,9 +143,12 @@ function evOut(e){const key=(e.session===undefined?0:e.session)+':'+e.id;const i
   const o={key:key,cls:e.cls,x:e.x,final:!!e.final,t:Date.now()};
   if(i>=0){const changed=evs[i].cls!==o.cls;if(!changed)o.t=evs[i].t;evs.splice(i,1)}
   evs.push(o);if(evs.length>300)evs.shift()}
-function algoReset(){algo.reset();evs=[];atr=[];finished=true}
+function algoReset(){algo.reset();evs=[];atr=[];finished=true;lastSess=-1}
 async function setMode(){if(connected||ctrl)await write(rec?CMD_COLLECT:CMD_LIVE)}
-document.getElementById('rec').onchange=async(ev)=>{if(active){ev.target.checked=rec;return}rec=ev.target.checked;localStorage.setItem('rec',rec?'1':'0');
+// REC stays as it is while a session runs, and while REC's ring is still emptying (turning it off then
+// would drop the end of the run from the file)
+function recLocked(){const k=live.k;return active||(rec&&connected&&!!k&&k.fill>0)}
+document.getElementById('rec').onchange=async(ev)=>{if(recLocked()){ev.target.checked=rec;return}rec=ev.target.checked;localStorage.setItem('rec',rec?'1':'0');
   try{await setMode()}catch(e){}live.reset();algoReset();show();dirty=true};
 // CLR: drop the recording kept on the phone (unsaved data and the last file). Two taps: the first arms it for 3 s.
 let clrArm=0;
@@ -185,6 +198,10 @@ async function connect(){
     const svc=await srv.getPrimaryService(SVC);
     const data=await svc.getCharacteristic(DATA);
     ctrl=await svc.getCharacteristic(CTRL);
+    // a reconnect may hand out a new characteristic object: unhook the old one so no notification is
+    // handled (and recorded) twice
+    if(dataChr&&dataChr!==data)dataChr.removeEventListener('characteristicvaluechanged',onData);
+    dataChr=data;
     data.removeEventListener('characteristicvaluechanged',onData);
     data.addEventListener('characteristicvaluechanged',onData);
     await data.startNotifications();
@@ -203,6 +220,9 @@ function onGone(){
 }
 document.getElementById('btn').onclick=async()=>{
   if(!connected){retry=0;connect();return}
+  // a START / STOP is still waiting for the board's status (1 Hz 'K'): a second tap now would be read
+  // against the old state and send the same command again (live mode: START then an immediate stop)
+  if(busy||pending)return;
   const btn=document.getElementById('btn');busy=true;btn.disabled=true;
   // START only when no session runs, STOP only when one does. Live: one press each. REC (collection
   // mode): a session ends on a double tap.
@@ -213,7 +233,7 @@ document.getElementById('btn').onclick=async()=>{
     if(want){if(rec){evs=[];atr=[]}await write(CMD_PRESS)}
     else{await write(CMD_END);await write(rec?CMD_COLLECT:CMD_LIVE)}
     pending={want:want,until:Date.now()+3500}}catch(e){}
-  setTimeout(()=>{busy=false;show()},400);
+  setTimeout(()=>{busy=false;show()},400);setTimeout(show,3600);
 };
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dev&&!connected&&!connecting){retry=0;connect()}});
 
@@ -235,15 +255,15 @@ function show(){
   else if(s.pipeRecent){b.textContent='PIPE';b.className='pipe'}
   else if(s.pipeOpen){b.textContent='pipe?';b.className='pipe2'}
   else{b.textContent='';b.className=''}
-  const rb=document.getElementById('rec');rb.checked=rec;rb.disabled=active;
+  const rl=recLocked(),rb=document.getElementById('rec');rb.checked=rec;rb.disabled=rl;
   document.getElementById('view').style.display=rec?'':'none';
-  document.getElementById('recl').className=(rec?'on':'')+(active?' dis':'');
+  document.getElementById('recl').className=(rec?'on':'')+(rl?' dis':'');
   const k=live.k,have=!!(nbytes||lastFile);
   const sv=document.getElementById('save');sv.style.display=(!active&&have)?'':'none';sv.textContent=draining()?'WAIT':'SAVE';
   const cb=document.getElementById('clr');cb.style.display=(!active&&have)?'':'none';
   const armed=Date.now()-clrArm<3000;cb.textContent=armed?'SURE?':'CLR';cb.className=armed?'sure':'';
   btn.textContent=connected?(pending?'...':(active?'STOP':'START')):(connecting?'...':(dev?'RECONNECT':'CONNECT'));
-  btn.className=connected?(active?'stop':''):'conn';btn.disabled=connecting||(connected&&busy);
+  btn.className=connected?(active?'stop':''):'conn';btn.disabled=connecting||(connected&&(busy||!!pending));
   return s;
 }
 const EVC={STUD:'rgba(255,40,40,0.85)',PLASTIC:'rgba(40,120,255,0.9)',COPPER:'rgba(255,140,0,0.95)'};
