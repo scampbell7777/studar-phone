@@ -30,7 +30,7 @@
  canvas{display:block;width:100%;background:#000;margin-top:3px}
  #ver{position:fixed;right:4px;bottom:2px;font-size:11px;color:#777;pointer-events:none;z-index:9}
 </style></head><body>
-<div id="ver">page v10 (rec = fast detector)</div>
+<div id="ver">page v11 (rec = fast detector)</div>
 <div id="root">
 <div id="top"><button id="btn">CONNECT</button><label id="recl"><input type="checkbox" id="rec">rec</label><button id="save" style="display:none">SAVE</button><button id="clr" style="display:none">CLR</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
@@ -47,7 +47,7 @@ const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-
 const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A, CMD_END=0x0B;
 // Self-update: version.txt holds the newest page version; if it is newer than this page, reload with
 // ?v=N (a new URL, so neither the browser cache nor the service worker can serve the old page).
-const PAGE_V=10;
+const PAGE_V=11;
 function checkUpdate(){if(active)return;fetch('version.txt?t='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{const v=parseInt(t);
   if(v>PAGE_V){const u=new URL(location.href);u.searchParams.set('v',v);location.replace(u.toString())}}).catch(()=>{})}
 setTimeout(checkUpdate,500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkUpdate()});
@@ -143,6 +143,9 @@ document.getElementById('clr').onclick=()=>{const now=Date.now();
 // The last recording is also kept in IndexedDB, so a page reload (the cure for a stuck iOS share
 // sheet) does not lose it. Errors show in the banner for a few seconds.
 let noteTxt='',noteUntil=0,sharing=0;
+// Connected: the board's buffer must be reported empty by a status message less than 3 s old
+// (a slow link can leave seconds of frames in the board; a stale status proves nothing).
+function draining(){if(!connected)return false;const k=live.k;return !k||Date.now()-(live.kt||0)>3000||k.fill>0}
 function note(t,ms){noteTxt=t;noteUntil=Date.now()+(ms||5000);show();setTimeout(show,(ms||5000)+100)}
 function dbOpen(){return new Promise((res,rej)=>{const r=indexedDB.open('studar',1);r.onupgradeneeded=()=>r.result.createObjectStore('f');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})}
 async function dbPut(f){try{const db=await dbOpen();await new Promise((res,rej)=>{const t=db.transaction('f','readwrite');
@@ -150,7 +153,7 @@ async function dbPut(f){try{const db=await dbOpen();await new Promise((res,rej)=
 (async()=>{try{const db=await dbOpen();const v=await new Promise(res=>{const r=db.transaction('f').objectStore('f').get('last');r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)});
   if(v&&!lastFile&&!nbytes){lastFile=new File([v.blob],v.name,{type:'application/octet-stream'});show()}}catch(e){}})();
 document.getElementById('save').onclick=async()=>{
-  {const k=live.k;if(connected&&k&&k.fill>0&&Date.now()-(live.kt||0)<3000){note('still receiving the end of the run, wait',3000);return}}
+  if(draining()){note('still receiving the end of the run from the board, wait',3000);return}
   if(nbytes){const d=new Date(),z=n=>String(n).padStart(2,'0');
     lastFile=new File(chunks,`studar_${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.bin`,{type:'application/octet-stream'});
     chunks=[];nbytes=0;dbPut(lastFile)}
@@ -233,8 +236,7 @@ function show(){
   const rb=document.getElementById('rec');rb.checked=rec;rb.disabled=active;
   document.getElementById('recl').className=(rec?'on':'')+(active?' dis':'');
   const k=live.k,have=!!(nbytes||lastFile);
-  const draining=connected&&k&&k.fill>0&&Date.now()-(live.kt||0)<3000;
-  const sv=document.getElementById('save');sv.style.display=(!active&&have)?'':'none';sv.textContent=draining?'WAIT':'SAVE';
+  const sv=document.getElementById('save');sv.style.display=(!active&&have)?'':'none';sv.textContent=draining()?'WAIT':'SAVE';
   const cb=document.getElementById('clr');cb.style.display=(!active&&have)?'':'none';
   const armed=Date.now()-clrArm<3000;cb.textContent=armed?'SURE?':'CLR';cb.className=armed?'sure':'';
   btn.textContent=connected?(pending?'...':(active?'STOP':'START')):(connecting?'...':(dev?'RECONNECT':'CONNECT'));
@@ -251,7 +253,9 @@ function drawRec(){
   plot(document.getElementById('band'),xs,[{y:atr.map(t=>t[2]),c:'#fff',cb:'#5ac8ff',dir:dir}],[-5,22],
     (g,X,Y,W,H,r)=>{marks(g,X,Y,W,H,r);g.strokeStyle='#f44';g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(5));g.lineTo(W,Y(5));g.stroke()});
   const c=document.getElementById('wf');fit(c);const g=c.getContext('2d'),r=window.devicePixelRatio||1;g.clearRect(0,0,c.width,c.height);
-  g.font=(14*r)+'px sans-serif';let y=18*r;g.fillStyle='#aaa';g.fillText('top: shadow depth (dB, up = deeper)   middle: wood echo   bars: red STUD, blue PIPE, orange copper?, hollow = not yet confirmed',6*r,y);
+  g.font=(14*r)+'px sans-serif';let y=18*r;
+  {const k=live.k;if(k&&k.fill>=15){g.fillStyle='#fa0';g.fillText(`LINK SLOW: board buffer ${k.fill}% (~${Math.round(k.fill*0.12)} s behind). Keep the phone close, roll slower.`,6*r,y);y+=18*r}}
+  g.fillStyle='#aaa';g.fillText('top: shadow depth (dB, up = deeper)   middle: wood echo   bars: red STUD, blue PIPE, orange copper?, hollow = not yet confirmed',6*r,y);
   for(const e of evs.slice(-6).reverse()){y+=18*r;g.fillStyle=EVC[e.cls];g.fillText(`${e.cls==='PLASTIC'?'PIPE':e.cls==='COPPER'?'PIPE (copper?)':'STUD'} at ${Math.round(e.x)} mm${e.final?'':'  (checking)'}`,6*r,y)}
 }
 function draw(){
