@@ -11,9 +11,16 @@
 // Lower level: PIPEALGO.Decoder (feed(u8) -> items), PIPEALGO.Detector (frame(iq Int16Array(200), enc2) -> events,
 // end() -> events, reset()).
 //
-// An event: {cls: 'STUD'|'PLASTIC'|'COPPER', x: mm from the session's first frame, enc2: encoder count at x,
-//            pass, dir (+1/-1), x_now: device position when decided (latency = |x_now - x|, ~170 mm),
-//            smin, w6, shallow, pt, coh, rpk, recov (features, dB / mm / ratio), session (Runner only)}
+// An event: {cls: 'STUD'|'PLASTIC'|'COPPER'|'NONE', id, final, x: mm from the session's first frame,
+//            enc2: encoder count at x, pass, dir (+1/-1), x_now: device position when decided,
+//            smin, w6, shallow, pt, coh, rpk, recov (features; pt/coh/rpk/recov are NaN on provisional calls),
+//            session (Runner only)}
+// Two stages per object, linked by id (a later event with the same id replaces the earlier one):
+//   final: false  provisional call from the shadow alone, as soon as the shadow ends (~20 mm after a pipe's
+//                 centre, ~40 mm after a stud's): 'STUD' or 'PLASTIC'
+//   final: true   the full decision with SAR focusing, ~75 mm after the centre: 'STUD' / 'PLASTIC' / 'COPPER',
+//                 or 'NONE' = retract the provisional call with this id. Objects found only by focusing get a
+//                 final event with a new id and no provisional one.
 
 var PIPEALGO = (function () {
   'use strict';
@@ -30,15 +37,25 @@ var PIPEALGO = (function () {
   const MAP_CELL = 4.0, MAP_MAX = 500, MAP_ALPHA_N = 8, BG_EVERY = 16, PT_HIST = 301;
   const RULES = { t_shadow: -5.0, t_coh: 0.5, t_pt: 5.0, t_shallow: 5.0, t_stud_shadow: -10.5, t_stud_coh: 0.6,
                   t_cu_pt: 8.5, t_cu_recov: 0.8 };
-  const EDGE_MM = 25.0, MERGE = 45, WIN = 30, STUD_NMS = 70.0, SMOOTH_H = 4;
+  const EDGE_MM = 25.0, SMOOTH_H = 4, PROV_LINK = 30.0;
+  // latency / timing settings (stream_detector.CONFIG; CONFIG_OLD = the first version)
+  const CONFIG = { hw_cap: 40, merge: 25, win: 20, peak_w: 10, stud_hold: false, pipe_look: 90, provisional: true,
+                   prov_stud_w6: 0, stud_nms: 90.0, prov_shallow: 6.5 };
+  const CONFIG_OLD = { hw_cap: 110, merge: 45, win: 30, peak_w: 15, stud_hold: true, pipe_look: 146, provisional: false,
+                       prov_stud_w6: 0, stud_nms: 70.0, prov_shallow: 5.0 };
 
-  // ---- focusing taps (stream_detector._taps)
-  const T = (function () {
+  // ---- focusing taps (stream_detector._taps), one table per aperture cap
+  const TAPS = new Map();
+  function taps(hw_cap) {
+    if (!TAPS.has(hw_cap)) TAPS.set(hw_cap, makeTaps(hw_cap));
+    return TAPS.get(hw_cap);
+  }
+  function makeTaps(hw_cap) {
     const J = [], O = [], I0 = [], FR = [], PR = [], PI = [];
     let hwmax = 0;
     for (let j = 0; j < NJ; j++) {
       const r0 = RANGE_MM[R0_IDX[j]];
-      const hw = Math.trunc(r0 * Math.tan(Math.asin(SIN_MAX)) / 1.0);
+      const hw = Math.min(Math.trunc(r0 * Math.tan(Math.asin(SIN_MAX)) / 1.0), hw_cap);
       hwmax = Math.max(hwmax, hw);
       for (let o = -hw; o <= hw; o++) {
         const r = Math.sqrt(r0 * r0 + o * o), rb = (r - 25.0) / 2.5;
@@ -49,8 +66,7 @@ var PIPEALGO = (function () {
     }
     return { J: Int32Array.from(J), O: Int32Array.from(O), I0: Int32Array.from(I0), FR: Float64Array.from(FR),
              PR: Float64Array.from(PR), PI: Float64Array.from(PI), n: J.length, hwmax: hwmax };
-  })();
-  const HWMAX = T.hwmax;
+  }
 
   function median(a) {                    // numpy-style median of an array-like
     const s = Float64Array.from(a).sort(), n = s.length;
@@ -115,7 +131,7 @@ var PIPEALGO = (function () {
     this.run_start = null; this.run_min = null;
     this.shadow_c = []; this.peak_c = []; this.peak_checked = 0;
     this.final = []; this.final_upto = 0;
-    this.held = []; this.studs = []; this.emitted = [];
+    this.held = []; this.studs = []; this.emitted = []; this.prov = [];
     this.flushed = false;
     this.Ire = new Float64Array(NJ); this.Iim = new Float64Array(NJ); this.N = new Float64Array(NJ);
   }
@@ -166,7 +182,7 @@ var PIPEALGO = (function () {
   Pass.prototype._focus = function (k, n) {
     const Ire = this.Ire, Iim = this.Iim, N = this.N, ring = this.ring;
     Ire.fill(0); Iim.fill(0); N.fill(0);
-    const J = T.J, O = T.O, I0 = T.I0, FR = T.FR, PR = T.PR, PI = T.PI;
+    const T = this.det.taps, J = T.J, O = T.O, I0 = T.I0, FR = T.FR, PR = T.PR, PI = T.PI;
     for (let t = 0; t < T.n; t++) {
       const idx = k + O[t];
       if (idx < 0 || idx >= n) continue;
@@ -195,13 +211,19 @@ var PIPEALGO = (function () {
       if (v < -4.0) {
         if (this.run_start === null) { this.run_start = k; this.run_min = k; }
         else if (v < this.sh[this.run_min]) this.run_min = k;
-        if (k - this.run_start > 400) { this.shadow_c.push(this.run_min); this.run_start = null; }
+        if (k - this.run_start > 400) {
+          this.shadow_c.push(this.run_min); this._provisional(this.run_start, k, this.run_min); this.run_start = null;
+        }
       } else if (this.run_start !== null) {
-        this.shadow_c.push(this.run_min); this.run_start = null;
+        this.shadow_c.push(this.run_min); this._provisional(this.run_start, k, this.run_min); this.run_start = null;
       }
     }
-    if (flush && this.run_start !== null) { this.shadow_c.push(this.run_min); this.run_start = null; }
-    lim = flush ? n : n - HWMAX;
+    if (flush && this.run_start !== null) {
+      this.shadow_c.push(this.run_min); this._provisional(this.run_start, this.sh.length, this.run_min);
+      this.run_start = null;
+    }
+    const C = det.cfg;
+    lim = flush ? n : n - det.taps.hwmax;
     while (this.pt_raw.length < lim) {
       const k = this.pt_raw.length;
       const f = this._focus(k, n);
@@ -214,13 +236,14 @@ var PIPEALGO = (function () {
       this.rpk.push(f[2]);
     }
     const ns = this.pt_raw.length;
-    lim = flush ? ns : ns - 15;
+    const PW = C.peak_w;
+    lim = flush ? ns : ns - PW;
     while (this.peak_checked < lim) {
       const k = this.peak_checked;
       const sc = this.coh[k] * (this.pt[k] > 3.0 ? 1 : 0);
       if (sc > 0.4) {
         let m = 0.0;
-        for (let i = Math.max(0, k - 15); i < Math.min(ns, k + 16); i++)
+        for (let i = Math.max(0, k - PW); i < Math.min(ns, k + PW + 1); i++)
           m = Math.max(m, this.coh[i] * (this.pt[i] > 3.0 ? 1 : 0));
         if (sc === m) this.peak_c.push(k);
       }
@@ -239,38 +262,77 @@ var PIPEALGO = (function () {
     this.peak_c = this.peak_c.filter(k => k >= S);
     while (this.final.length) {
       const f = this.final[0];
-      const grp = this.final.filter(k => k - f < MERGE);
-      if (!flush && f + MERGE > S) break;
-      const last = grp[grp.length - 1], hi = last + WIN + 1;
+      const grp = this.final.filter(k => k - f < C.merge);
+      if (!flush && f + C.merge > S) break;
+      const last = grp[grp.length - 1], hi = last + C.win + 1;
       if (!flush && ns < hi + 3) break;
       this.final = this.final.slice(grp.length);
       this._decide(grp, flush ? n : null);
     }
     if (this.held.length) {
       const nxt = Math.min(this.final.length ? this.final[0] : S, S);
-      const ready = h => flush || nxt > h.k + STUD_NMS + WIN;
+      const ready = h => flush || nxt > h.k + C.stud_nms + C.win;
       const rel = this.held.filter(ready);
       if (rel.length) {
         this.held = this.held.filter(h => !ready(h));
         const st = rel.filter(h => h.cls === 'STUD').sort((a, b) => a.smin - b.smin);
         for (const h of st) {
-          if (!this.studs.some(x => Math.abs(h.x - x) < STUD_NMS)) { this.studs.push(h.x); this._out(h); }
+          if (!this.studs.some(x => Math.abs(h.x - x) < C.stud_nms)) { this.studs.push(h.x); this._out(h); }
         }
         for (const h of rel) if (h.cls !== 'STUD' && !this._near_stud(h.x)) this._out(h);
       }
     }
+    // provisional calls the final stage did not confirm: retract
+    if (this.prov.length) {
+      const nxt = Math.min(this.final.length ? this.final[0] : S, S);
+      const keep = [];
+      for (const p of this.prov) {
+        if (flush || nxt > p.k + PROV_LINK + C.merge) {
+          if (!this.held.some(h => Math.abs(p.x - h.x) < PROV_LINK)) {
+            det._emit(Object.assign({}, p, { cls: 'NONE' }), true);
+            continue;
+          }
+        }
+        keep.push(p);
+      }
+      this.prov = keep;
+    }
   };
   Pass.prototype._near_stud = function (x) {
-    return this.studs.some(s => Math.abs(x - s) < STUD_NMS) ||
-      this.held.some(h => h.cls === 'STUD' && Math.abs(x - h.x) < STUD_NMS);
+    const D = this.det.cfg.stud_nms;
+    return this.studs.some(s => Math.abs(x - s) < D) ||
+      this.held.some(h => h.cls === 'STUD' && Math.abs(x - h.x) < D);
   };
   Pass.prototype._out = function (f) {
     if (this.emitted.some(x => Math.abs(f.x - x) < 20.0)) return;
     this.emitted.push(f.x);
-    this.det._emit(f);
+    let best = null;                                  // the provisional call this confirms / revises
+    for (const p of this.prov)
+      if (Math.abs(p.x - f.x) < PROV_LINK && (best === null || Math.abs(p.x - f.x) < Math.abs(best.x - f.x))) best = p;
+    if (best !== null) { this.prov.splice(this.prov.indexOf(best), 1); f.id = best.id; }
+    else f.id = this.det._new_id();
+    this.det._emit(f, true);
+  };
+  // shadow-only call as soon as a shadow run ends: STUD if deep + wood echo, else PLASTIC
+  Pass.prototype._provisional = function (a, b, km) {
+    const det = this.det, C = det.cfg;
+    if (!C.provisional) return;
+    const sm = this.sh[km];
+    if (sm >= det.rules.t_shadow || Math.abs(this.xs[km] - this.xs[0]) < EDGE_MM) return;
+    const shal = maxOf(this.sl, Math.max(0, a - 10), b);
+    let w6 = 0;
+    for (let i = a; i < b; i++) if (this.sh[i] < -6.0) w6++;
+    const st = shal > C.prov_shallow && sm < det.rules.t_stud_shadow && w6 >= C.prov_stud_w6;
+    const x = this.xs[km];
+    if (this.prov.some(p => p.cls === 'STUD' && Math.abs(x - p.x) < C.stud_nms) ||
+        this.studs.some(s => Math.abs(x - s) < C.stud_nms)) return;
+    const f = { cls: st ? 'STUD' : 'PLASTIC', x: x, k: km, smin: sm, w6: w6, shallow: shal,
+                pt: NaN, coh: NaN, rpk: NaN, recov: NaN, dir: this.dir, id: det._new_id(), pass: this.idx };
+    this.prov.push(f);
+    det._emit(f, false);
   };
   Pass.prototype._decide = function (grp, nfin) {
-    const det = this.det, sh = this.sh, n = sh.length;
+    const det = this.det, sh = this.sh, n = sh.length, WIN = det.cfg.win;
     const lo = Math.max(0, grp[0] - WIN), hi = Math.min(n, grp[grp.length - 1] + WIN + 1);
     const ns = this.pt.length;
     let ks = lo;
@@ -299,9 +361,13 @@ var PIPEALGO = (function () {
     const c = classify(f, det.rules);
     if (c === 'NONE') return;
     f.cls = c; f.pass = this.idx; f.dir = this.dir;
-    if (c === 'STUD') { this.held.push(f); return; }
+    if (c === 'STUD') {
+      if (det.cfg.stud_hold) this.held.push(f);       // decided once nothing deeper can follow
+      else if (!this.studs.some(x => Math.abs(f.x - x) < det.cfg.stud_nms)) { this.studs.push(f.x); this._out(f); }
+      return;
+    }
     if (this._near_stud(f.x)) return;
-    const a = f.k + 1, b = Math.min(n, f.k + Math.trunc(STUD_NMS) + 2 * WIN + 16);
+    const a = f.k + 1, b = Math.min(n, f.k + det.cfg.pipe_look);
     if (b > a && minOf(sh, a, b) < det.rules.t_stud_shadow && maxOf(this.sl, a, b) > det.rules.t_shallow)
       this.held.push(f);
     else this._out(f);
@@ -328,6 +394,8 @@ var PIPEALGO = (function () {
   function Detector(opts) {
     this.scale = (opts && opts.mmPerCount) || 0.9817477042468102;
     this.rules = Object.assign({}, RULES, (opts && opts.rules) || {});
+    this.cfg = Object.assign({}, CONFIG, (opts && opts.config) || {});
+    this.taps = taps(this.cfg.hw_cap);
     this.reset();
   }
   Detector.prototype.reset = function () {
@@ -337,14 +405,15 @@ var PIPEALGO = (function () {
     this.passes_info = [];
     this.cur = null; this.npass = 0; this.dir = 0;
     this.held0 = []; this.x0 = null; this.ext = null; this.pending = [];
-    this.out = []; this.x_now = 0.0;
+    this.out = []; this.nid = 0; this.x_now = 0.0;
     // live: x mm now, dir, shadow / shallow dB at the device (~5 mm behind), stud_now (stud shadow under the
     // device now), target_now (something blocking the beam), bg_cells (4 mm wall cells seen; < ~40 = still learning)
     this.live = { x: 0.0, dir: 0, shadow: 0.0, shallow: 0.0, stud_now: false, target_now: false, bg_cells: 0 };
   };
-  Detector.prototype._emit = function (f) {
+  Detector.prototype._new_id = function () { return ++this.nid; };
+  Detector.prototype._emit = function (f, final) {
     const e = { cls: f.cls, x: f.x, pass: f.pass, dir: f.dir, smin: f.smin, w6: f.w6, shallow: f.shallow,
-                pt: f.pt, coh: f.coh, rpk: f.rpk, recov: f.recov };
+                pt: f.pt, coh: f.coh, rpk: f.rpk, recov: f.recov, id: f.id, final: final };
     e.x_now = this.x_now;
     e.enc2 = this.e0 + Math.round(e.x / this.scale);
     this.out.push(e);
@@ -506,5 +575,6 @@ var PIPEALGO = (function () {
     return this.session === null ? [] : this._tag(this.det.end());
   };
 
-  return { Runner: Runner, Decoder: Decoder, Detector: Detector, classify: classify, RULES: RULES };
+  return { Runner: Runner, Decoder: Decoder, Detector: Detector, classify: classify, RULES: RULES,
+           CONFIG: CONFIG, CONFIG_OLD: CONFIG_OLD };
 })();

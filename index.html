@@ -25,7 +25,7 @@
  canvas{display:block;width:100%;background:#000;margin-top:3px}
  #ver{position:fixed;right:4px;bottom:2px;font-size:11px;color:#777;pointer-events:none;z-index:9}
 </style></head><body>
-<div id="ver">page v6 (REC = new detector)</div>
+<div id="ver">page v7 (REC = fast detector)</div>
 <div id="root">
 <div id="top"><button id="btn">CONNECT</button><button id="rec">REC</button><button id="save" style="display:none">SAVE</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
@@ -113,7 +113,13 @@ function onData(e){const v=e.target.value,u=new Uint8Array(v.buffer,v.byteOffset
 // new detector (pipe_algo.js, analysis_free): runs on the full frames of REC mode
 const algo=new PIPEALGO.Runner();
 let evs=[],atr=[],finished=true,algoErr='',lastSess=-1;
-function evOut(e){if(e.session!==undefined&&e.session!==lastSess){lastSess=e.session}evs.push({cls:e.cls,x:e.x,t:Date.now()});if(evs.length>300)evs.shift()}
+// one marker per object (session, id): a provisional call (final false, from the shadow) is replaced
+// by the full call (final true, with focusing), or removed when the full call is 'NONE'
+function evOut(e){const key=(e.session===undefined?0:e.session)+':'+e.id;const i=evs.findIndex(v=>v.key===key);
+  if(e.cls==='NONE'){if(i>=0)evs.splice(i,1);return}
+  const o={key:key,cls:e.cls,x:e.x,final:!!e.final,t:Date.now()};
+  if(i>=0){const changed=evs[i].cls!==o.cls;if(!changed)o.t=evs[i].t;evs.splice(i,1)}
+  evs.push(o);if(evs.length>300)evs.shift()}
 function algoReset(){algo.reset();evs=[];atr=[];finished=true}
 async function setMode(){if(connected||ctrl)await write(rec?CMD_COLLECT:CMD_LIVE)}
 document.getElementById('rec').onclick=async()=>{if(active)return;rec=!rec;localStorage.setItem('rec',rec?'1':'0');
@@ -190,15 +196,15 @@ function show(){
 const EVC={STUD:'rgba(255,40,40,0.85)',PLASTIC:'rgba(40,120,255,0.9)',COPPER:'rgba(255,140,0,0.95)'};
 function drawRec(){
   const xs=atr.map(t=>t[0]),dir=xs.length?STUDAR.passDirs(xs):[];
-  const marks=(g,X,Y,W,H,r)=>{for(const e of evs){g.fillStyle=EVC[e.cls]||'#fff';g.fillRect(X(e.x)-2*r,0,4*r,H)}
+  const marks=(g,X,Y,W,H,r)=>{for(const e of evs){if(e.final){g.fillStyle=EVC[e.cls]||'#fff';g.fillRect(X(e.x)-2*r,0,4*r,H)}else{g.strokeStyle=EVC[e.cls]||'#fff';g.setLineDash([]);g.lineWidth=1.5*r;g.strokeRect(X(e.x)-3*r,1,6*r,H-2)}}
       if(xs.length){g.strokeStyle='#0f0';g.setLineDash([]);g.lineWidth=2*r;const px=X(xs[xs.length-1]);g.beginPath();g.moveTo(px,0);g.lineTo(px,H);g.stroke()}};
   plot(document.getElementById('score'),xs,[{y:atr.map(t=>-t[1]),c:'#ff0',cb:'#5ac8ff',dir:dir}],[-3,25],
     (g,X,Y,W,H,r)=>{marks(g,X,Y,W,H,r);for(const [v,col] of [[10.5,'#f44'],[5,'#0cf']]){g.strokeStyle=col;g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(v));g.lineTo(W,Y(v));g.stroke()}});
   plot(document.getElementById('band'),xs,[{y:atr.map(t=>t[2]),c:'#fff',cb:'#5ac8ff',dir:dir}],[-5,22],
     (g,X,Y,W,H,r)=>{marks(g,X,Y,W,H,r);g.strokeStyle='#f44';g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(5));g.lineTo(W,Y(5));g.stroke()});
   const c=document.getElementById('wf');fit(c);const g=c.getContext('2d'),r=window.devicePixelRatio||1;g.clearRect(0,0,c.width,c.height);
-  g.font=(14*r)+'px sans-serif';let y=18*r;g.fillStyle='#aaa';g.fillText('top: shadow depth (dB, up = deeper)   middle: wood echo   bars: red STUD, blue PIPE, orange copper?',6*r,y);
-  for(const e of evs.slice(-6).reverse()){y+=18*r;g.fillStyle=EVC[e.cls];g.fillText(`${e.cls==='PLASTIC'?'PIPE':e.cls==='COPPER'?'PIPE (copper?)':'STUD'} at ${Math.round(e.x)} mm`,6*r,y)}
+  g.font=(14*r)+'px sans-serif';let y=18*r;g.fillStyle='#aaa';g.fillText('top: shadow depth (dB, up = deeper)   middle: wood echo   bars: red STUD, blue PIPE, orange copper?, hollow = not yet confirmed',6*r,y);
+  for(const e of evs.slice(-6).reverse()){y+=18*r;g.fillStyle=EVC[e.cls];g.fillText(`${e.cls==='PLASTIC'?'PIPE':e.cls==='COPPER'?'PIPE (copper?)':'STUD'} at ${Math.round(e.x)} mm${e.final?'':'  (checking)'}`,6*r,y)}
 }
 function draw(){
   if(rec){show();drawRec();return}
