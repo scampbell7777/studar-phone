@@ -30,7 +30,7 @@
  canvas{display:block;width:100%;background:#000;margin-top:3px}
  #ver{position:fixed;right:4px;bottom:2px;font-size:11px;color:#777;pointer-events:none;z-index:9}
 </style></head><body>
-<div id="ver">page v9 (rec = fast detector)</div>
+<div id="ver">page v10 (rec = fast detector)</div>
 <div id="root">
 <div id="top"><button id="btn">CONNECT</button><label id="recl"><input type="checkbox" id="rec">rec</label><button id="save" style="display:none">SAVE</button><button id="clr" style="display:none">CLR</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
@@ -47,7 +47,7 @@ const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-
 const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A, CMD_END=0x0B;
 // Self-update: version.txt holds the newest page version; if it is newer than this page, reload with
 // ?v=N (a new URL, so neither the browser cache nor the service worker can serve the old page).
-const PAGE_V=9;
+const PAGE_V=10;
 function checkUpdate(){if(active)return;fetch('version.txt?t='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{const v=parseInt(t);
   if(v>PAGE_V){const u=new URL(location.href);u.searchParams.set('v',v);location.replace(u.toString())}}).catch(()=>{})}
 setTimeout(checkUpdate,500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkUpdate()});
@@ -139,15 +139,32 @@ document.getElementById('rec').onchange=async(ev)=>{if(active){ev.target.checked
 let clrArm=0;
 document.getElementById('clr').onclick=()=>{const now=Date.now();
   if(now-clrArm>3000){clrArm=now;show();setTimeout(show,3100);return}
-  clrArm=0;chunks=[];nbytes=0;lastFile=null;show()};
+  clrArm=0;chunks=[];nbytes=0;lastFile=null;dbPut(null);note('cleared');show()};
+// The last recording is also kept in IndexedDB, so a page reload (the cure for a stuck iOS share
+// sheet) does not lose it. Errors show in the banner for a few seconds.
+let noteTxt='',noteUntil=0,sharing=0;
+function note(t,ms){noteTxt=t;noteUntil=Date.now()+(ms||5000);show();setTimeout(show,(ms||5000)+100)}
+function dbOpen(){return new Promise((res,rej)=>{const r=indexedDB.open('studar',1);r.onupgradeneeded=()=>r.result.createObjectStore('f');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})}
+async function dbPut(f){try{const db=await dbOpen();await new Promise((res,rej)=>{const t=db.transaction('f','readwrite');
+  if(f)t.objectStore('f').put({blob:f,name:f.name},'last');else t.objectStore('f').delete('last');t.oncomplete=res;t.onerror=()=>rej(t.error)})}catch(e){}}
+(async()=>{try{const db=await dbOpen();const v=await new Promise(res=>{const r=db.transaction('f').objectStore('f').get('last');r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)});
+  if(v&&!lastFile&&!nbytes){lastFile=new File([v.blob],v.name,{type:'application/octet-stream'});show()}}catch(e){}})();
 document.getElementById('save').onclick=async()=>{
+  {const k=live.k;if(connected&&k&&k.fill>0&&Date.now()-(live.kt||0)<3000){note('still receiving the end of the run, wait',3000);return}}
   if(nbytes){const d=new Date(),z=n=>String(n).padStart(2,'0');
     lastFile=new File(chunks,`studar_${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.bin`,{type:'application/octet-stream'});
-    chunks=[];nbytes=0}
-  if(!lastFile)return;
-  try{if(navigator.canShare&&navigator.canShare({files:[lastFile]})){await navigator.share({files:[lastFile]});return}}catch(e){if(e&&e.name==='AbortError')return}
-  const a=document.createElement('a');a.href=URL.createObjectURL(lastFile);a.download=lastFile.name;document.body.appendChild(a);a.click();
-  setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},10000)};
+    chunks=[];nbytes=0;dbPut(lastFile)}
+  if(!lastFile){note('nothing to save');return}
+  if(Date.now()-sharing<15000){note('share sheet still open? if stuck: reload page, SAVE again (data kept)',8000);return}
+  const kb=Math.round(lastFile.size/1024);
+  try{if(navigator.canShare&&navigator.canShare({files:[lastFile]})){sharing=Date.now();note(`sharing ${lastFile.name} (${kb} kB)`,3000);
+      await navigator.share({files:[lastFile]});sharing=0;note('shared',2000);return}
+    note('no file sharing here: trying download',4000)}
+  catch(e){sharing=0;if(e&&e.name==='AbortError'){note('share cancelled',2500);return}
+    note(`share failed: ${(e&&(e.name+' '+(e.message||'')))||e}`.slice(0,70)+'  reload page + SAVE (data kept)',10000)}
+  try{const a=document.createElement('a');a.href=URL.createObjectURL(lastFile);a.download=lastFile.name;document.body.appendChild(a);a.click();
+    setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},10000)}catch(e){}
+};
 async function write(b){const a=new Uint8Array([b]);
   if(ctrl.writeValueWithResponse)await ctrl.writeValueWithResponse(a);else await ctrl.writeValue(a)}
 async function connect(){
@@ -203,7 +220,8 @@ function show(){
   const ba=boardActive();
   if(pending&&(ba===pending.want||Date.now()>pending.until))pending=null;
   active=connected&&(pending?pending.want:ba);
-  if(!connected){b.textContent=msg;b.className=msg?'msg':''}
+  if(Date.now()<noteUntil){b.textContent=noteTxt;b.className='msg'}
+  else if(!connected){b.textContent=msg;b.className=msg?'msg':''}
   else if(rec){const k=live.k,fill=k?k.fill:0,L=algo.live,last=evs.length?evs[evs.length-1]:null;
     if(active&&L&&L.stud_now){b.textContent='STUD';b.className='stud'}
     else if(last&&Date.now()-last.t<2500){b.textContent=last.cls==='STUD'?'STUD':last.cls==='COPPER'?'PIPE (copper?)':'PIPE';b.className=last.cls==='STUD'?'stud':last.cls==='COPPER'?'cu':'pipe'}
@@ -215,7 +233,8 @@ function show(){
   const rb=document.getElementById('rec');rb.checked=rec;rb.disabled=active;
   document.getElementById('recl').className=(rec?'on':'')+(active?' dis':'');
   const k=live.k,have=!!(nbytes||lastFile);
-  document.getElementById('save').style.display=(!active&&have&&!(k&&k.fill>0))?'':'none';
+  const draining=connected&&k&&k.fill>0&&Date.now()-(live.kt||0)<3000;
+  const sv=document.getElementById('save');sv.style.display=(!active&&have)?'':'none';sv.textContent=draining?'WAIT':'SAVE';
   const cb=document.getElementById('clr');cb.style.display=(!active&&have)?'':'none';
   const armed=Date.now()-clrArm<3000;cb.textContent=armed?'SURE?':'CLR';cb.className=armed?'sure':'';
   btn.textContent=connected?(pending?'...':(active?'STOP':'START')):(connecting?'...':(dev?'RECONNECT':'CONNECT'));

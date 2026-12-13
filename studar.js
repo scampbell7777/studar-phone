@@ -100,6 +100,7 @@ var STUDAR = (function () {
     if (typ === 0x4B && u8.length >= 17) {            // 'K'
       const active = u8[1] !== 0, sid = dv.getUint16(2, true);
       this.k = { active: active, sid: sid, fill: u8[12], enc2: dv.getInt32(13, true) };
+      this.kt = Date.now();
       if (!this.ksync) return;
       // After a reconnect or reload the start / end events may have gone by: take the board's word
       // for whether a session runs, so START / STOP sends the right press.
