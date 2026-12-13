@@ -14,6 +14,8 @@
  #btn:disabled{background:#555}
  #banner{flex:1;border-radius:10px;font-size:30px;font-weight:700;text-align:center;line-height:44px;color:#fff;white-space:nowrap;overflow:hidden}
  #banner.stud{background:#d00000}
+ #banner.pipe{background:#1f5fbf}
+ #banner.pipe2{background:#14305f}
  #banner.msg{font-size:16px;font-weight:400;color:#aaa}
  #rec,#save{flex:0 0 70px;font-size:18px;font-weight:700;border:0;border-radius:10px;background:#333;color:#ccc}
  #rec.on{background:#b00020;color:#fff}
@@ -158,7 +160,10 @@ function show(){
   if(!connected){b.textContent=msg;b.className=msg?'msg':''}
   else if(rec){const k=live.k,fill=k?k.fill:0;b.className='msg';
     b.textContent=`REC ${(nbytes/1e6).toFixed(1)} MB`+(k?`  ring ${fill}%`:'')+(!active&&fill>0?'  receiving...':'')}
-  else{b.textContent=s.stud?'STUD':'';b.className=s.stud?'stud':''}
+  else if(s.stud){b.textContent='STUD';b.className='stud'}
+  else if(s.pipeRecent){b.textContent='PIPE';b.className='pipe'}
+  else if(s.pipeOpen){b.textContent='pipe?';b.className='pipe2'}
+  else{b.textContent='';b.className=''}
   const rb=document.getElementById('rec');rb.className=rec?'on':'';rb.disabled=active;
   const k=live.k;document.getElementById('save').style.display=(!active&&(nbytes||lastFile)&&!(k&&k.fill>0))?'':'none';
   btn.textContent=connected?(active?'STOP':'START'):(connecting?'...':(dev?'RECONNECT':'CONNECT'));
@@ -167,9 +172,10 @@ function show(){
 }
 function draw(){
   const s=show(),xs=s.trace.x;
-  plot(document.getElementById('score'),xs,[{y:s.trace.score,c:'#ff0',cb:'#5ac8ff',dir:s.trace.dir}],[Math.min(-5,mn(s.trace.score)),Math.max(25,mx(s.trace.score))],
+  plot(document.getElementById('score'),xs,[{y:s.trace.score,c:'#ff0',cb:'#5ac8ff',dir:s.trace.dir},{y:s.trace.pscore.map(v=>v*3),c:'#0cf',cb:'#0cf',dir:s.trace.dir,d:1}],[Math.min(-5,mn(s.trace.score)),Math.max(25,mx(s.trace.score))],
     (g,X,Y,W,H,r)=>{g.fillStyle='rgba(255,0,0,0.3)';for(const [a,bb] of s.studs){const p=X(Math.min(a,bb)),q=X(Math.max(a,bb));g.fillRect(p,0,Math.max(q-p,2),H)}
-      for(const [v,col] of [[11,'#f44'],[6,'#f99']]){g.strokeStyle=col;g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(v));g.lineTo(W,Y(v));g.stroke()}
+      g.fillStyle='rgba(40,120,255,0.8)';for(const a of s.pipes){g.fillRect(X(a)-2*r,0,4*r,H)}
+      for(const [v,col] of [[11,'#f44'],[6,'#f99'],[10.5,'#0cf']]){g.strokeStyle=col;g.setLineDash([6*r,4*r]);g.beginPath();g.moveTo(0,Y(v));g.lineTo(W,Y(v));g.stroke()}
       if(xs.length){g.strokeStyle='#0f0';g.setLineDash([]);g.lineWidth=2*r;const px=X(xs[xs.length-1]);g.beginPath();g.moveTo(px,0);g.lineTo(px,H);g.stroke()}});
   plot(document.getElementById('band'),xs,[{y:s.trace.v,c:'#fff',cb:'#5ac8ff',dir:s.trace.dir},{y:s.trace.base,c:'#fa0',d:1}]);
   wf(document.getElementById('wf'),s.wf);

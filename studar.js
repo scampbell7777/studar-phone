@@ -3,9 +3,10 @@
 // No DOM here, so it also runs headless for checks.
 //
 // Packets (notifications on the data characteristic, little-endian; layouts in ../../app.c):
-//   'D' detector state per 2 mm ENC2 bin: x mm i16, far/near dB, baseline dB, score dB (i16 x100), tone u8
+//   'D' detector state per 2 mm ENC2 bin: x mm i16, far/near dB, baseline dB, score dB (i16 x100), tone u8,
+//       [pipe-1+] pipe score dB i16 x100, state u8 (0 none, 1 pipe event open, 2 stud)
 //   'W' log amplitude profile every 5th frame: 100 x u8 (dB x 2.5)
-//   'C' event: code u8 (1 start, 2 press, 3 end, 4 stud on, 5 stud off), session u16, index u16,
+//   'C' event: code u8 (1 start, 2 press, 3 end, 4 stud on, 5 stud off, 6 pipe found: ENC2 = its peak), session u16, index u16,
 //       counter u32, ENC2 i32, ENC1 i32, ms u32, queued u32, lost u32 (30 bytes)
 //   'K' 1 Hz status: session active u8, session u16, queued u32, lost u32, ring fill u8, ENC2 i32, ...
 // Other packet types are ignored.
@@ -42,6 +43,8 @@ var STUDAR = (function () {
     this.trace = [];             // [x mm, smoothed far/near dB, baseline dB, score dB]
     this.studs = [];             // [from mm, to mm] where the board beeped
     this.studOn = null;
+    this.pipes = [];             // [x mm, peak dB, time ms] of confirmed pipes
+    this.state = 0;
     this.wf = [];                // last WF_ROWS 'W' profiles (Uint8Array, value / 2.5 = dB)
     this.k = null;
   };
@@ -61,8 +64,10 @@ var STUDAR = (function () {
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), typ = u8[0];
     if (typ === 0x44 && u8.length >= 10) {            // 'D'
       if (this.curSession() !== undefined) {
+        const ps = u8.length >= 13 ? dv.getInt16(10, true) / 100 : NaN;
+        this.state = u8.length >= 13 ? u8[12] : (u8[9] ? 2 : 0);
         this.trace.push([dv.getInt16(1, true), dv.getInt16(3, true) / 100, dv.getInt16(5, true) / 100,
-                         dv.getInt16(7, true) / 100]);
+                         dv.getInt16(7, true) / 100, ps]);
         if (this.trace.length > TRACE_MAX + 500) this.trace.splice(0, this.trace.length - TRACE_MAX);
       }
       return;
@@ -77,7 +82,7 @@ var STUDAR = (function () {
       if (code === 1) {
         this.newSession(sid).startEnc2 = e2;
         this.trace = [];
-        this.studs = []; this.studOn = null;
+        this.studs = []; this.studOn = null; this.pipes = [];
       }
       let s = this.sessions.get(sid);
       if (s === undefined) s = this.newSession(sid);   // joined mid-session
@@ -86,6 +91,9 @@ var STUDAR = (function () {
         const x = (e2 - s.startEnc2) * 0.982;
         if (code === 4) this.studOn = x;
         else if (this.studOn !== null) { this.studs.push([this.studOn, x]); this.studOn = null; }
+      }
+      if (sid === this.cur && s.startEnc2 !== null && code === 6) {
+        this.pipes.push([(e2 - s.startEnc2) * 0.982, dv.getUint16(4, true) / 10, Date.now()]);
       }
       return;
     }
@@ -111,9 +119,12 @@ var STUDAR = (function () {
     const x = tr.map(t => t[0]);
     const snap = {
       stud: !!(s && this.studOn !== null && !s.ended),
+      pipeOpen: !!(s && !s.ended && this.state === 1),
+      pipeRecent: this.pipes.length > 0 && Date.now() - this.pipes[this.pipes.length - 1][2] < 2000,
+      pipes: this.pipes.map(p => p[0]),
       active: !!(s && !s.ended),
       studs: this.studs.slice(),
-      trace: { x: x, v: tr.map(t => t[1]), base: tr.map(t => t[2]), score: tr.map(t => t[3]),
+      trace: { x: x, v: tr.map(t => t[1]), base: tr.map(t => t[2]), score: tr.map(t => t[3]), pscore: tr.map(t => t[4]),
                dir: tr.length ? passDirs(x) : [] },
       wf: null
     };
