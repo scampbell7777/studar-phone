@@ -15,11 +15,14 @@
  #banner{flex:1;border-radius:10px;font-size:30px;font-weight:700;text-align:center;line-height:44px;color:#fff;white-space:nowrap;overflow:hidden}
  #banner.stud{background:#d00000}
  #banner.msg{font-size:16px;font-weight:400;color:#aaa}
+ #rec,#save{flex:0 0 70px;font-size:18px;font-weight:700;border:0;border-radius:10px;background:#333;color:#ccc}
+ #rec.on{background:#b00020;color:#fff}
+ #save{background:#1f5fbf;color:#fff}
  #flip{flex:0 0 44px;font-size:22px;border:0;border-radius:10px;background:#333;color:#ccc}
  canvas{display:block;width:100%;background:#000;margin-top:3px}
 </style></head><body>
 <div id="root">
-<div id="top"><button id="btn">CONNECT</button><div id="banner"></div><button id="flip">&#8635;</button></div>
+<div id="top"><button id="btn">CONNECT</button><button id="rec">REC</button><button id="save" style="display:none">SAVE</button><div id="banner"></div><button id="flip">&#8635;</button></div>
 <canvas id="score"></canvas>
 <canvas id="band"></canvas>
 <canvas id="wf"></canvas>
@@ -30,7 +33,7 @@
 // Bluetooth (Bluefy on iOS) instead of polling collect.py.
 const SVC='8f1e0001-3b6c-4b8e-9d2a-5a7c1e3f6b21', DATA='8f1e0002-3b6c-4b8e-9d2a-5a7c1e3f6b21',
       CTRL='8f1e0003-3b6c-4b8e-9d2a-5a7c1e3f6b21', NAME='studarpcb';
-const CMD_PRESS=0x0C, CMD_LIVE=0x0D;
+const CMD_PRESS=0x0C, CMD_LIVE=0x0D, CMD_COLLECT=0x0A;
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 
 // Landscape always: in portrait the page is turned 90 degrees so the distance axis runs along the
@@ -87,7 +90,25 @@ function wf(c,d){
 // ---- Bluetooth ----
 const live=new STUDAR.Live();
 let dev=null,ctrl=null,connected=false,connecting=false,busy=false,active=false,msg='',retry=0;
-function onData(e){const v=e.target.value;live.handle(new Uint8Array(v.buffer,v.byteOffset,v.byteLength));dirty=true}
+// REC mode: the board runs in collection mode (raw frames, nothing lost) and every notification is
+// kept in the same layout as collect.py's raw log (f64 time s, u16 length, bytes); SAVE hands the file
+// to the phone (share sheet / download). Convert on the PC: python bin2npz.py <file> --label <name>.
+let rec=localStorage.getItem('rec')==='1',chunks=[],nbytes=0,lastFile=null;
+function onData(e){const v=e.target.value,u=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
+  if(rec){const h=new DataView(new ArrayBuffer(10));h.setFloat64(0,Date.now()/1000,true);h.setUint16(8,u.length,true);
+    chunks.push(h.buffer,u.slice());nbytes+=10+u.length}
+  live.handle(u);dirty=true}
+async function setMode(){if(connected||ctrl)await write(rec?CMD_COLLECT:CMD_LIVE)}
+document.getElementById('rec').onclick=async()=>{if(active)return;rec=!rec;localStorage.setItem('rec',rec?'1':'0');
+  try{await setMode()}catch(e){}live.reset();show();dirty=true};
+document.getElementById('save').onclick=async()=>{
+  if(nbytes){const d=new Date(),z=n=>String(n).padStart(2,'0');
+    lastFile=new File(chunks,`studar_${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.bin`,{type:'application/octet-stream'});
+    chunks=[];nbytes=0}
+  if(!lastFile)return;
+  try{if(navigator.canShare&&navigator.canShare({files:[lastFile]})){await navigator.share({files:[lastFile]});return}}catch(e){if(e&&e.name==='AbortError')return}
+  const a=document.createElement('a');a.href=URL.createObjectURL(lastFile);a.download=lastFile.name;document.body.appendChild(a);a.click();
+  setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},10000)};
 async function write(b){const a=new Uint8Array([b]);
   if(ctrl.writeValueWithResponse)await ctrl.writeValueWithResponse(a);else await ctrl.writeValue(a)}
 async function connect(){
@@ -106,7 +127,7 @@ async function connect(){
     data.removeEventListener('characteristicvaluechanged',onData);
     data.addEventListener('characteristicvaluechanged',onData);
     await data.startNotifications();
-    await write(CMD_LIVE);
+    await write(rec?CMD_COLLECT:CMD_LIVE);
     connected=true;retry=0;
   }catch(e){
     msg=(e&&e.name==='NotFoundError')?'':String((e&&e.message)||e).slice(0,60);
@@ -122,8 +143,10 @@ function onGone(){
 document.getElementById('btn').onclick=async()=>{
   if(!connected){retry=0;connect();return}
   const btn=document.getElementById('btn');busy=true;btn.disabled=true;
-  // START only when no session runs, STOP only when one does: one press each (live mode)
-  try{const s=live.snapshot();if(s.active===active)await write(CMD_PRESS)}catch(e){}
+  // START only when no session runs, STOP only when one does. Live: one press each. REC (collection
+  // mode): a session ends on a double tap.
+  try{const s=live.snapshot();if(s.active===active){await write(CMD_PRESS);
+    if(active&&rec){await new Promise(r=>setTimeout(r,120));await write(CMD_PRESS)}}}catch(e){}
   setTimeout(()=>{busy=false;show()},800);
 };
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dev&&!connected&&!connecting){retry=0;connect()}});
@@ -133,7 +156,11 @@ function show(){
   const btn=document.getElementById('btn'),b=document.getElementById('banner'),s=live.snapshot();
   active=connected&&s.active;
   if(!connected){b.textContent=msg;b.className=msg?'msg':''}
+  else if(rec){const k=live.k,fill=k?k.fill:0;b.className='msg';
+    b.textContent=`REC ${(nbytes/1e6).toFixed(1)} MB`+(k?`  ring ${fill}%`:'')+(!active&&fill>0?'  receiving...':'')}
   else{b.textContent=s.stud?'STUD':'';b.className=s.stud?'stud':''}
+  const rb=document.getElementById('rec');rb.className=rec?'on':'';rb.disabled=active;
+  const k=live.k;document.getElementById('save').style.display=(!active&&(nbytes||lastFile)&&!(k&&k.fill>0))?'':'none';
   btn.textContent=connected?(active?'STOP':'START'):(connecting?'...':(dev?'RECONNECT':'CONNECT'));
   btn.className=connected?(active?'stop':''):'conn';btn.disabled=connecting||(connected&&busy);
   return s;

@@ -1,7 +1,7 @@
 // Offline cache for the studar phone page. Answers from the cache first (so the page loads with no
 // network at all), and refreshes the cache from the server in the background when it can.
 // Bump VERSION when the file list changes.
-const VERSION = 'studar-ble-1';
+const VERSION = 'studar-ble-2';
 const FILES = ['./', 'index.html', 'studar.js', 'manifest.webmanifest', 'icon.svg'];
 
 self.addEventListener('install', e => {
