@@ -557,9 +557,67 @@ var PIPEALGO = (function () {
   }
 
   // ---- decode + detect, a new detector per session (session number in the frame records)
+
+  // ---- v13: the board's simple threshold detector (app.c det_frame / det_bin_value, firmware pipe-1), for display.
+  // Per 2 mm bin: near = mean power of points 5-19, far = points 60-99 (stud channel), back = points 40-99 (pipe channel).
+  // Each channel value is 10 log10(far or back / near); 30 mm box mean; baseline = 70th percentile of the last 300 mm;
+  // score = baseline - value (dB, up = far dropped and/or near rose). STUD on > 11 off < 6; PIPE open > 3.5, close < 2.0,
+  // dropped if STUD fires while open (reported at close, at the peak). Also near / back alone (dB vs their 300 mm median).
+  function SChan() { this.box = []; this.hist = []; this.s = 0; this.base = 0; }
+  SChan.prototype.push = function (v, pct) {
+    this.box.push(v); if (this.box.length > 15) this.box.shift();
+    let s = 0; for (const b of this.box) s += b; s /= this.box.length;
+    this.hist.push(s); if (this.hist.length > 150) this.hist.shift();
+    const a = this.hist.slice().sort((x, y) => x - y), pos = pct * (a.length - 1), lo = Math.floor(pos), fr = pos - lo;
+    let base = a[lo]; if (lo + 1 < a.length) base += fr * (a[lo + 1] - a[lo]);
+    this.s = s; this.base = base; return base - s;
+  };
+  function Simple(mpc) { this.um = Math.round((mpc || 0.9817477042468102) * 1000); this.reset(); }
+  Simple.prototype.reset = function () {
+    this.e0 = null; this.bin = 0; this.n = 0; this.af = 0; this.an = 0; this.ab = 0; this.dir = 1;
+    this.ch = [new SChan(), new SChan(), new SChan(), new SChan()];   // stud, pipe, near alone, back alone
+    this.on = false; this.popen = false; this.pveto = false; this.ppk = 0; this.pxk = 0;
+    this.tr = []; this.ev = [];   // tr: [x mm, near rise dB, back drop dB, stud score, pipe score]; ev: [cls, x, final]
+  };
+  Simple.prototype.frame = function (iq, e2) {
+    if (this.e0 === null) { this.e0 = e2; this.bin = 0; }
+    const um = (e2 - this.e0) * this.um;
+    const b = um >= 0 ? Math.floor(um / 2000) : -Math.floor((-um + 1999) / 2000);
+    if (b !== this.bin) {
+      if (this.n > 0 && this.an > 0 && this.af > 0 && this.ab > 0) {
+        const v = 10 * Math.log10(this.af / this.an), vb = 10 * Math.log10(this.ab / this.an);
+        const ln = 10 * Math.log10(this.an / this.n), lb = 10 * Math.log10(this.ab / this.n);
+        let steps = Math.min(50, Math.abs(b - this.bin)); this.dir = b > this.bin ? 1 : -1;
+        for (let k = 0; k < steps; k++) this._value(b * 2, v, vb, ln, lb);
+      }
+      this.bin = b; this.af = this.an = this.ab = 0; this.n = 0;
+    }
+    let far = 0, near = 0, mid = 0;
+    for (let i = 40; i < 60; i++) mid += iq[2 * i] * iq[2 * i] + iq[2 * i + 1] * iq[2 * i + 1];
+    for (let i = 60; i < 100; i++) far += iq[2 * i] * iq[2 * i] + iq[2 * i + 1] * iq[2 * i + 1];
+    for (let i = 5; i < 20; i++) near += iq[2 * i] * iq[2 * i] + iq[2 * i + 1] * iq[2 * i + 1];
+    this.af += far / 40; this.an += near / 15; this.ab += (far + mid) / 60; this.n++;
+  };
+  Simple.prototype._value = function (x, v, vb, ln, lb) {
+    const sc = this.ch[0].push(v, 0.7), ps = this.ch[1].push(vb, 0.7);
+    const nr = -this.ch[2].push(ln, 0.5), bd = this.ch[3].push(lb, 0.5);
+    if (!this.on && sc > 11) { this.on = true; this.ev.push(['STUD', x, true]); }
+    else if (this.on && sc < 6) this.on = false;
+    const xc = x - this.dir * 2 * (this.ch[1].box.length - 1) / 2;
+    if (!this.popen && ps > 3.5) { this.popen = true; this.pveto = false; this.ppk = ps; this.pxk = xc; }
+    if (this.popen) {
+      if (ps > this.ppk) { this.ppk = ps; this.pxk = xc; }
+      this.pveto = this.pveto || this.on;
+      if (ps < 2.0) { this.popen = false; if (!this.pveto) this.ev.push(['PIPE', this.pxk, true]); }
+    }
+    this.tr.push([x, nr, bd, sc, ps]); if (this.tr.length > 6000) this.tr.splice(0, 1000);
+    if (this.ev.length > 300) this.ev.shift();
+  };
+
   function Runner(opts) { this.opts = opts || {}; this.reset(); }
   Runner.prototype.reset = function () {
     this.dec = new Decoder(); this.det = new Detector(this.opts); this.session = null; this.frames = 0;
+    this.simple = new Simple((this.opts && this.opts.mmPerCount) || 0.9817477042468102);
     this.live = this.det.live;
   };
   Runner.prototype.handle = function (u8) {
@@ -568,11 +626,12 @@ var PIPEALGO = (function () {
       if (it.type !== 'F') continue;
       if (it.session !== this.session) {
         if (this.session !== null) evs = evs.concat(this._tag(this.det.end()));
-        this.det.reset();
+        this.det.reset(); this.simple.reset();
         this.session = it.session;
       }
       this.frames++;
       evs = evs.concat(this._tag(this.det.frame(it.iq, it.enc2)));
+      this.simple.frame(it.iq, it.enc2);
     }
     this.live = this.det.live;
     return evs;
@@ -582,6 +641,6 @@ var PIPEALGO = (function () {
     return this.session === null ? [] : this._tag(this.det.end());
   };
 
-  return { Runner: Runner, Decoder: Decoder, Detector: Detector, classify: classify, RULES: RULES,
+  return { Runner: Runner, Decoder: Decoder, Detector: Detector, Simple: Simple, classify: classify, RULES: RULES,
            CONFIG: CONFIG, CONFIG_OLD: CONFIG_OLD };
 })();
